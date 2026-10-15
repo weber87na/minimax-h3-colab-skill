@@ -12,7 +12,7 @@ This repository is a standalone Codex skill for creating short MiniMax H3 Ref2VA
 ## Quick start / 快速開始
 
 ```bash
-git clone https://github.com/killkli/minimax-h3-colab-skill.git
+git clone https://github.com/weber87na/minimax-h3-colab-skill.git
 cd minimax-h3-colab-skill
 ./install.sh
 uv python install 3.12
@@ -32,6 +32,7 @@ After OAuth2 is complete, run one inference with:
 ./run_colab_inference.sh \
   --image /absolute/path/reference.png \
   --prompt /absolute/path/prompt.txt \
+  --quality high --duration 8 --seed 42 --timeout 10800 \
   --output /absolute/path/result.mp4
 ```
 
@@ -40,3 +41,15 @@ After OAuth2 is complete, run one inference with:
 Repeat `--image` for 1–9 ordered references. Their order maps to `<Picture 1>` through `<Picture 9>`, and the UTF-8 prompt file is uploaded verbatim to the notebook.
 
 The runner uses Colab compute units and remote GPU allocation. It does not run the H3 model on the local computer. See the language-specific README for prerequisites, batch manifests, session behavior, limits, and troubleshooting.
+
+## Quality options / 品質選項
+
+| Option | English | 繁體中文 |
+| --- | --- | --- |
+| `--quality fast` | Compatibility default: Turbo, 4 reference steps | 相容預設：Turbo，參照模式 4 步 |
+| `--quality balanced` | Base model, 20 steps | 基礎模型，20 步 |
+| `--quality high` | Base model, 50 steps, larger references, CRF 16 | 基礎模型，50 步、較大參照圖、CRF 16 |
+
+The example above opts into `high`; the default is `fast` unless `H3_QUALITY_PRESET` is set. Start with 5–8 seconds and 1–2 shots, since `high` takes more GPU time. Add `--dry-run` to validate and preview settings without allocating Colab. Each output includes a JSON settings sidecar for A/B comparisons. All presets default to 1344 × 768; this is not a 2K output guarantee. Actual visual quality still depends on references, prompt, seed, and motion; these presets have not yet been compared on a real GPU.
+
+上例明確選用 `high`；未指定時預設為 `fast`（可用 `H3_QUALITY_PRESET` 調整）。高品質模式消耗更多 GPU 時間，建議先試 5–8 秒、1–2 個鏡頭。加上 `--dry-run` 可驗證輸入並預覽設定，不會配置 Colab。每支影片會附上 JSON 設定紀錄，方便 A/B 比較。所有模式預設為 1344 × 768，並不保證 2K 輸出；實際畫質仍取決於參照圖、prompt、seed 與動作，目前尚未以真實 GPU 比較這三組設定。

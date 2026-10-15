@@ -27,6 +27,7 @@ def record(kind, **values):
     with log.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps({"command": kind, **values}) + "\n")
 if command == "usage":
+    record("usage")
     print("Current balance: 100.00 compute units")
     print("Usage rate: 0.00/hr")
     print("Active assignments: 0")
@@ -47,13 +48,21 @@ elif command == "exec":
     envs = [args[i + 1] for i, value in enumerate(args[:-1]) if value == "--env"]
     values = dict(item.split("=", 1) for item in envs)
     output = values["H3_OUTPUT_PATH"]
-    record("exec", output=output, refs=json.loads(values["H3_REFERENCE_IMAGES"]), prompt=values["H3_PROMPT_FILE"])
+    record("exec", output=output, refs=json.loads(values["H3_REFERENCE_IMAGES"]), prompt=values["H3_PROMPT_FILE"],
+           env=values, timeout=args[args.index("--timeout") + 1])
     if values.get("H3_OUTPUT_PREFIX") == os.environ.get("FAKE_FAIL_PREFIX"):
         print("simulated inference failure", file=sys.stderr)
         sys.exit(7)
     remote_path = root / "remote" / output.lstrip("/")
     remote_path.parent.mkdir(parents=True, exist_ok=True)
     remote_path.write_bytes(b"fake video bytes")
+    metadata_path = root / "remote" / values["H3_METADATA_PATH"].lstrip("/")
+    metadata_path.write_text(json.dumps({
+        "seed": int(values["H3_SEED"]),
+        "quality_preset": values["H3_QUALITY_PRESET"],
+        "effective_diffusion_variant": "int8_convrot",
+        "notebook_metadata_downloaded": True,
+    }), encoding="utf-8")
 elif command == "download":
     remote = args[-2]
     target = pathlib.Path(args[-1])
@@ -117,7 +126,188 @@ class RunnerTests(unittest.TestCase):
 
     def calls(self) -> list[dict[str, object]]:
         path = self.state_dir / "calls.jsonl"
-        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.is_file() else []
+
+    def run_manifest(self, manifest: Path, **overrides) -> dict:
+        options = dict(
+            session=None, gpu="A100", high_mem=True, stop_on_complete=False,
+            progress_path=None, output_dir=self.root / "outputs", exec_timeout=100,
+        )
+        options.update(overrides)
+        return runner.run_batch(manifest, **options)
+
+    def shell_arguments(self) -> list[str]:
+        manifest = self.manifest(1, prompt_file=True)
+        job = json.loads(manifest.read_text(encoding="utf-8"))["jobs"][0]
+        return [
+            str(Path(__file__).resolve().parents[1] / "run_colab_inference.sh"),
+            "--image", job["reference_images"][0], "--prompt", job["prompt_file"],
+            "--output", str(self.root / "from-shell.mp4"),
+        ]
+
+    def test_quality_presets_keep_legacy_fast_and_use_base_model_for_quality(self) -> None:
+        fast = runner.resolve_render_settings({}, {})
+        self.assertEqual(fast["quality_preset"], "fast")
+        self.assertEqual((fast["steps"], fast["sampler"], fast["scheduler"]), (4, "euler", "beta"))
+        self.assertTrue(fast["use_turbo"])
+        balanced = runner.resolve_render_settings({"quality_preset": "balanced"}, {})
+        high = runner.resolve_render_settings({"quality_preset": "high"}, {})
+        for settings in (balanced, high):
+            self.assertFalse(settings["use_turbo"])
+            self.assertEqual((settings["sampler"], settings["scheduler"]), ("res_multistep", "simple"))
+        self.assertEqual(balanced["steps"], 20)
+        self.assertEqual((high["steps"], high["video_crf"], high["reference_image_size"]), (50, 16, "max"))
+
+    def test_manifest_cli_and_job_settings_precedence(self) -> None:
+        manifest = self.manifest(2)
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        data.update(quality_preset="high", steps=40, width=1344, height=768, video_crf=19)
+        data["jobs"][0].update(quality_preset="fast", steps=6, width=1024, height=576)
+        manifest.write_text(json.dumps(data), encoding="utf-8")
+        jobs = runner.resolve_jobs(data, self.root / "outputs")
+        self.assertEqual(jobs[0]["render_settings"]["quality_preset"], "fast")
+        self.assertEqual(jobs[0]["render_settings"]["steps"], 6)
+        self.assertEqual(jobs[1]["render_settings"]["quality_preset"], "high")
+        self.assertEqual(jobs[1]["render_settings"]["steps"], 40)
+        result = subprocess.run([
+            sys.executable, str(runner.SKILL_DIR / "scripts" / "runner.py"), "batch",
+            "--manifest", str(manifest), "--output-dir", str(self.root / "outputs"),
+            "--quality", "balanced", "--steps", "30", "--width", "768", "--height", "1344",
+            "--crf", "17", "--reference-image-size", "max", "--diffusion-variant", "bf16", "--dry-run",
+        ], capture_output=True, text=True, check=True, timeout=30)
+        jobs = json.loads(result.stdout)["jobs"]
+        first, second = (job["render_settings"] for job in jobs)
+        self.assertEqual((first["quality_preset"], first["steps"], first["width"], first["height"]), ("fast", 6, 1024, 576))
+        self.assertEqual((second["quality_preset"], second["steps"], second["width"], second["height"]), ("balanced", 30, 768, 1344))
+        for settings in (first, second):
+            self.assertEqual((settings["video_crf"], settings["reference_image_size"], settings["diffusion_variant"]), (17, "max", "bf16"))
+        self.assertEqual(self.calls(), [])
+
+    def test_invalid_render_settings_fail_before_any_colab_call(self) -> None:
+        manifest = self.manifest(1)
+        for invalid in (
+            {"quality_preset": "ultra"}, {"quality_preset": ["high"]},
+            {"steps": 0}, {"steps": 101}, {"steps": 2.5}, {"steps": True},
+            {"video_crf": -1}, {"video_crf": 52}, {"reference_image_size": "original"},
+            {"diffusion_variant": "fp16"}, {"width": 1345}, {"width": 1376},
+            {"width": 1024, "height": 1024}, {"height": 0}, {"width": True},
+        ):
+            with self.subTest(settings=invalid), patch.object(runner, "call_colab") as colab:
+                with self.assertRaises(ValueError):
+                    self.run_manifest(manifest, render_defaults=invalid)
+                colab.assert_not_called()
+
+    def test_invalid_execution_timeout_fails_before_colab(self) -> None:
+        manifest = self.manifest(1)
+        for timeout in (0, -1, float("nan"), float("inf")):
+            with self.subTest(timeout=timeout), patch.object(runner, "call_colab") as colab:
+                with self.assertRaisesRegex(ValueError, "timeout"):
+                    self.run_manifest(manifest, exec_timeout=timeout)
+                colab.assert_not_called()
+
+    def test_sidecar_cannot_overwrite_source_manifest_or_prompt(self) -> None:
+        for source_kind in ("manifest", "prompt"):
+            with self.subTest(source=source_kind):
+                manifest = self.manifest(1, prompt_file=True)
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+                source = manifest
+                if source_kind == "prompt":
+                    source = self.root / "source-prompt.json"
+                    source.write_text("complete prompt for <Picture 1>", encoding="utf-8")
+                    data["jobs"][0]["prompt_file"] = str(source)
+                data["jobs"][0]["output_path"] = str(source.with_suffix(".mp4"))
+                manifest.write_text(json.dumps(data), encoding="utf-8")
+                before = source.read_bytes()
+                with patch.object(runner, "call_colab") as colab:
+                    with self.assertRaisesRegex(ValueError, "overwrite an input"):
+                        self.run_manifest(manifest)
+                    colab.assert_not_called()
+                self.assertEqual(source.read_bytes(), before)
+                self.assertFalse(source.with_suffix(".mp4").exists())
+
+    def test_progress_cannot_overwrite_metadata_sidecar(self) -> None:
+        manifest = self.manifest(1)
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        output = self.root / "final-video.mp4"
+        data["jobs"][0]["output_path"] = str(output)
+        manifest.write_text(json.dumps(data), encoding="utf-8")
+        sidecar = output.with_suffix(".json")
+        sidecar.write_bytes(b'{"existing": "settings"}')
+        before = manifest.read_bytes()
+        with patch.object(runner, "call_colab") as colab:
+            with self.assertRaisesRegex(ValueError, "Progress path"):
+                self.run_manifest(manifest, progress_path=sidecar)
+            colab.assert_not_called()
+        self.assertEqual(manifest.read_bytes(), before)
+        self.assertEqual(sidecar.read_bytes(), b'{"existing": "settings"}')
+        self.assertFalse(output.exists())
+
+    def test_dry_run_never_looks_up_or_calls_colab(self) -> None:
+        manifest = self.manifest(1)
+        with patch.object(runner, "_colab_path", side_effect=AssertionError("must stay offline")) as lookup:
+            result = self.run_manifest(manifest, dry_run=True, render_defaults={"quality_preset": "high"})
+        lookup.assert_not_called()
+        self.assertEqual(result["status"], "dry_run")
+        self.assertEqual(result["jobs"][0]["seed"], 100)
+        self.assertEqual(result["jobs"][0]["render_settings"]["steps"], 50)
+        self.assertEqual(self.calls(), [])
+        self.assertFalse(Path(result["jobs"][0]["output"]).exists())
+
+    def test_shell_dry_run_works_without_colab_installed(self) -> None:
+        arguments = self.shell_arguments()
+        (self.fake_bin / "colab").unlink()
+        # An isolated PATH proves the launcher does not require an installed CLI.
+        for command, source in (("python3", sys.executable), ("dirname", "/usr/bin/dirname")):
+            (self.fake_bin / command).symlink_to(source)
+        environment = {**os.environ, "PATH": str(self.fake_bin)}
+        result = subprocess.run(["/bin/bash", *arguments, "--quality", "high", "--seed", "42", "--dry-run"],
+                                env=environment, capture_output=True, text=True, check=True, timeout=30)
+        preview = json.loads(result.stdout)
+        self.assertEqual(preview["status"], "dry_run")
+        self.assertEqual(preview["jobs"][0]["seed"], 42)
+        self.assertEqual(preview["jobs"][0]["render_settings"]["quality_preset"], "high")
+        self.assertEqual(self.calls(), [])
+
+    def test_shell_rejects_unpaired_dimensions_before_session_creation(self) -> None:
+        result = subprocess.run([*self.shell_arguments(), "--width", "768"],
+                                capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("both --width and --height", result.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_shell_forwards_all_quality_flags_and_downloads_metadata(self) -> None:
+        subprocess.run([
+            *self.shell_arguments(), "--quality", "high", "--duration", "6", "--seed", "987654321",
+            "--width", "768", "--height", "1344", "--steps", "48", "--crf", "15",
+            "--reference-image-size", "max", "--diffusion-variant", "bf16", "--timeout", "10800",
+        ], capture_output=True, text=True, check=True, timeout=30)
+        call = next(call for call in self.calls() if call["command"] == "exec")
+        expected_env = {
+            "H3_QUALITY_PRESET": "high", "H3_DURATION_SECONDS": "6.0", "H3_SEED": "987654321",
+            "H3_WIDTH": "768", "H3_HEIGHT": "1344", "H3_STEPS": "48", "H3_VIDEO_CRF": "15",
+            "H3_REFERENCE_IMAGE_SIZE": "max", "H3_DIFFUSION_VARIANT": "bf16", "H3_JOB_TIMEOUT_SECONDS": "10800.0",
+        }
+        self.assertEqual({key: call["env"][key] for key in expected_env}, expected_env)
+        self.assertEqual(float(call["timeout"]), 10800)
+        metadata = json.loads((self.root / "from-shell.json").read_text(encoding="utf-8"))
+        self.assertTrue(metadata["notebook_metadata_downloaded"])
+        self.assertEqual(metadata["effective_diffusion_variant"], "int8_convrot")
+        self.assertEqual(metadata["seed"], 987654321)
+        self.assertEqual(metadata["requested_seed"], 987654321)
+        self.assertEqual(metadata["requested_duration_seconds"], 6)
+        self.assertEqual(metadata["requested_settings"]["steps"], 48)
+        self.assertFalse(metadata["requested_settings"]["use_turbo"])
+        self.assertTrue(any(call["command"] == "download" and call["target"] == "from-shell.json" for call in self.calls()))
+
+    def test_extended_timeout_reaches_colab_cli_and_host_watchdog(self) -> None:
+        with patch.object(runner, "call_colab", wraps=runner.call_colab) as colab:
+            result = self.run_manifest(self.manifest(1), exec_timeout=10800)
+        self.assertEqual(result["status"], "completed")
+        call = next(item for item in colab.call_args_list if item.args[0][0] == "exec")
+        args = call.args[0]
+        self.assertEqual(float(args[args.index("--timeout") + 1]), 10800)
+        self.assertIn("H3_JOB_TIMEOUT_SECONDS=10800", args)
+        self.assertEqual(call.kwargs["timeout"], 10860)
 
     def test_usage_parser_handles_labelled_colab_cli_output(self) -> None:
         result = runner.parse_usage("Current balance: 1,234.50 compute units\nUsage rate: 12.00/hr\nActive assignments: 3\n")

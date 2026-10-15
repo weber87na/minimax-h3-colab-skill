@@ -24,7 +24,7 @@ The optional `ffprobe` program is used to verify that a downloaded MP4 contains 
 ## Clone and install the skill
 
 ```bash
-git clone <repository-url> minimax-h3-colab-skill
+git clone https://github.com/weber87na/minimax-h3-colab-skill.git
 cd minimax-h3-colab-skill
 ./install.sh
 ```
@@ -96,12 +96,13 @@ Create a UTF-8 text file such as `prompt.txt`, then run:
 
 The first image is exposed to the notebook as `<Picture 1>`, the second as `<Picture 2>`, and so on. Pass 1–9 non-empty image files. The prompt file must be non-empty UTF-8 text and is uploaded unchanged. If `--output` is omitted, the MP4 is written next to the first reference image with a `_minimax_h3.mp4` suffix.
 
-The default clip length is 12 seconds. Set `H3_DURATION_SECONDS` to a value from 4 through 15:
+The default clip length is 12 seconds. Use `--duration` (or `H3_DURATION_SECONDS`) for 4–15 seconds, and `--seed` for repeatable comparisons:
 
 ```bash
-H3_DURATION_SECONDS=8 ./run_colab_inference.sh \
+./run_colab_inference.sh \
   --image /absolute/path/reference.png \
-  --prompt /absolute/path/prompt.txt
+  --prompt /absolute/path/prompt.txt \
+  --quality high --duration 8 --seed 42 --timeout 10800
 ```
 
 The shell launcher requests an A100 high-memory runtime by default. These environment variables change the request:
@@ -113,14 +114,57 @@ The shell launcher requests an A100 high-memory runtime by default. These enviro
 | `COLAB_HIGH_MEM` | `1` | Set to `0` to omit `--high-mem` |
 | `COLAB_EXEC_TIMEOUT` | `3600` | Per-notebook execution timeout in seconds |
 | `COLAB_SESSION_NAME` | generated | Reusable session name for the runner |
-| `H3_DURATION_SECONDS` | `12` | Clip duration, from 4 to 15 seconds |
+| `H3_DURATION_SECONDS` | `12` | Clip duration, from 4 to 15 seconds; overridden by `--duration` |
+| `H3_QUALITY_PRESET` | `fast` | Single/batch quality override for root defaults; `--quality` and per-job settings take priority |
+
+## Choosing video quality
+
+Use `--quality high` when you want to spend more GPU time on detail. Start with a 5–8 second clip and 1–2 simple shots. The compatibility default remains `fast`; no existing command silently switches to the heavier model path.
+
+| Preset | Model / Turbo LoRA | Reference steps / first-last steps | Sampler / scheduler | Reference processing | MP4 CRF |
+| --- | --- | --- | --- | --- | --- |
+| `fast` | Base + Turbo LoRA | 4 / 8 | `euler` / `beta` | `match` | 20 |
+| `balanced` | Base, no Turbo LoRA | 20 / 20 | `res_multistep` / `simple` | `match` | 18 |
+| `high` | Base, no Turbo LoRA | 50 / 50 | `res_multistep` / `simple` | `max` | 16 |
+
+`match` sizes references to the output; `max` uses the model's larger reference processing limit, up to a 2048-pixel short edge without enlarging smaller inputs, and takes more time. A lower CRF reduces encoding loss and usually increases file size. The base sampling settings follow the [official ComfyUI H3 tutorial](https://docs.comfy.org/tutorials/video/minimax/minimax-h3), which recommends 20 steps and describes increasing to 50 for detail.
+
+All presets default to 1344 × 768. The [open-weight H3 model](https://huggingface.co/MiniMaxAI/MiniMax-H3) uses a native 768-pixel short edge; the hosted service's 2K capability does not imply native 2K support here. Custom dimensions must be multiples of 32, have a shortest edge no greater than 768, and cover no more than 1344 × 768 pixels. Use `--width 768 --height 1344` for portrait. Pass width and height together.
+
+`high` uses the FP16 video VAE. The diffusion variant remains hardware-aware `auto` unless overridden. Choosing `bf16` applies to diffusion weights only; it does not make the text encoder or all other components full precision.
+
+Both single and batch commands accept these optional overrides:
+
+| CLI option | Manifest key | Purpose |
+| --- | --- | --- |
+| `--quality fast\|balanced\|high` | `quality_preset` | Select the preset |
+| `--width N --height N` | `width`, `height` | Set an allowed output canvas |
+| `--steps N` | `steps` | Override sampling steps (integer 1–100) |
+| `--crf N` | `video_crf` | Override MP4 compression (integer 0–51) |
+| `--reference-image-size match\|max` | `reference_image_size` | Choose reference processing size |
+| `--diffusion-variant auto\|bf16\|int8_convrot\|fp8_scaled` | `diffusion_variant` | Select diffusion weights; `auto` chooses automatically |
+| `--dry-run` | — | Validate inputs and print resolved settings without allocating Colab |
+
+Explicit settings override the corresponding preset values. Extra steps on the Turbo preset are not a reliable way to improve quality; use the base-model presets for a detail-focused trial. For batches, root manifest fields are defaults; CLI overrides replace those root defaults, and each job's explicit fields take precedence over both. For example, `batch --quality high` still respects a job with `"quality_preset": "fast"`. Other explicit root settings, such as `"steps": 12`, remain overrides even when you select a different quality preset; inspect `--dry-run` for the effective result. If `H3_QUALITY_PRESET` is set, it overrides the root quality default for both commands; an explicit `--quality` overrides the environment value, and an explicit per-job quality has final priority. Single-video commands additionally accept `--duration` and `--seed`.
+
+Preview the high-quality configuration before allocating compute:
+
+```bash
+./run_colab_inference.sh \
+  --image /absolute/path/reference.png \
+  --prompt /absolute/path/prompt.txt \
+  --quality high --duration 8 --seed 42 --timeout 10800 --dry-run
+```
+
+Remove `--dry-run` to generate the clip. `high` is substantially more expensive than Turbo and may require a longer timeout or more available GPU memory; `10800` seconds is a starting allowance, not a completion guarantee. Presets do not guarantee better motion, anatomy, identity, or adherence. These bundled configurations have not yet been compared using real GPU renders. For a fair A/B test, keep references, prompt, duration, canvas, and seed fixed, and review the actual clips. The JSON sidecar beside each MP4 (`result.mp4` → `result.json`) records effective settings and model versions to make the comparison traceable.
 
 ## Batch inference
 
-For several clips, keep all jobs in one manifest so they reuse one Colab session and the loaded model. Example `jobs.json`:
+For several clips, keep all jobs in one manifest so they reuse one Colab session. Model weights can remain loaded when the configuration matches; changing quality or diffusion variants can require different weights. Example `jobs.json`:
 
 ```json
 {
+  "quality_preset": "high",
   "jobs": [
     {
       "id": "intro",
@@ -136,6 +180,7 @@ For several clips, keep all jobs in one manifest so they reuse one Colab session
     {
       "id": "demo",
       "title": "CLI demo",
+      "quality_preset": "fast",
       "reference_images": ["/absolute/path/girl-front.png"],
       "prompt": "A concise Ref2VA prompt referring to <Picture 1>.",
       "duration_seconds": 12,
@@ -156,7 +201,7 @@ python3 scripts/runner.py batch \
   --progress /absolute/path/outputs/progress.json
 ```
 
-The runner validates all local inputs before starting. It uploads each job's references and prompt, executes the bundled notebook, downloads and verifies the MP4, and continues with the next job. A later failure does not delete completed outputs. A session created by the batch is stopped during cleanup, including after an error or timeout. If you pass `--session NAME` to reuse an existing session, add `--stop-on-complete` when that session should be stopped after the queue.
+Add `--dry-run` to inspect the full manifest without creating or reusing a remote session. The runner validates all local inputs before starting. It uploads each job's references and prompt, executes the bundled notebook, downloads and verifies the MP4, and continues with the next job. A later failure does not delete completed outputs. A session created by the batch is stopped during cleanup, including after an error or timeout. If you pass `--session NAME` to reuse an existing session, add `--stop-on-complete` when that session should be stopped after the queue.
 
 The installed skill can also be invoked directly without the cloned repository:
 
@@ -172,6 +217,7 @@ python3 "${CODEX_HOME:-$HOME/.codex}/skills/minimax-h3-colab/scripts/runner.py" 
 - A prompt file is read as UTF-8 and sent as the complete prompt; the runner does not translate, summarize, or rewrite it.
 - A prompt cannot refer to a picture number greater than the number of images uploaded for that job.
 - Each video duration must be between 4 and 15 seconds.
+- When creating a new prompt, assign each subject to its reference, preserve appearance across shots, and use one main action per shot. Specify framing, camera movement, and timing; keep dialogue and sounds attached to the correct action. Start with 1–2 shots in 5–8 seconds and avoid conflicting motion instructions. Supplied prompt files remain unchanged.
 - For guided prompts in another application, use the runner's `compose_ref2va_prompt` helper to produce `subject_definitions`, `summary`, `retention_analysis`, ordered shot blocks, `overall_soundscape`, and `non_diegetic_music`.
 - The reference image guide is available in the [MiniMax H3 Ref2VA prompt guide](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md).
 
@@ -179,7 +225,7 @@ Reference images describe visual identity and appearance. They do not automatica
 
 ## Direct notebook use
 
-`assets/MiniMax_H3_Turbo_Colab.ipynb` is the exact notebook the runner uploads and executes. It can also be opened manually in Colab for inspection or debugging. The runner's environment variables select reference mode, remote image paths, prompt path, duration, seed, output path, and execution timeout. Keep the notebook copy in this repository with the runner so the two stay compatible.
+`assets/MiniMax_H3_Turbo_Colab.ipynb` is the exact notebook the runner uploads and executes. It can also be opened manually in Colab for inspection or debugging. Despite its historical Turbo filename, it supports all three quality presets. The runner's environment variables select reference mode, remote image paths, prompt path, duration, seed, quality, dimensions, steps, reference processing, diffusion weights, encoding, output path, and execution timeout. Keep the notebook copy in this repository with the runner so the two stay compatible.
 
 ## Troubleshooting
 
@@ -188,6 +234,8 @@ Reference images describe visual identity and appearance. They do not automatica
 | `colab` is missing | Run `uv tool install google-colab-cli`, then ensure the uv tool bin directory is on `PATH`. |
 | OAuth or usage fails | Run `colab --auth=oauth2 usage` interactively and complete the printed Google authorization flow. |
 | GPU allocation fails | Check Colab plan, compute-unit balance, requested GPU, and high-memory availability. Try `--no-high-mem` or another supported GPU. |
+| Quality preset appears ignored | Use `--dry-run`; explicit per-job settings take priority over CLI and root defaults. |
+| Canvas is rejected | Supply width and height together; use multiples of 32, a short edge at most 768 pixels, and an area at most 1344 × 768. |
 | A batch times out | Do not blindly retry while the remote kernel may still be running. The runner attempts to stop a session it owns and records completed jobs in progress state. |
 | Prompt picture validation fails | Match `<Picture N>` to the 1-based order of the 1–9 `reference_images` entries. |
 | Output exists but is rejected | Install `ffprobe` and inspect the downloaded file's video and audio streams. |

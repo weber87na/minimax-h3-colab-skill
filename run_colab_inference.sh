@@ -12,6 +12,16 @@ Options:
   -i, --image PATH    Local reference image (required; repeat 1–9 times)
   -p, --prompt PATH   Local UTF-8 prompt text file (required)
   -o, --output PATH   Output MP4 path (default: next to the first image)
+  --quality MODE     fast (Turbo, default), balanced (20 steps), high (50 steps)
+  --duration SECONDS Requested duration, 4–15 seconds
+  --seed INTEGER     Fixed seed for comparing settings
+  --width W --height H  Native canvas (default: 1344 x 768, aligned to 32)
+  --steps INTEGER    Override steps, 1–100 (extra Turbo steps may not help)
+  --crf INTEGER      Output compression, 0–51 (lower = larger files)
+  --reference-image-size MODE  match or max (max keeps more reference detail)
+  --diffusion-variant MODE     auto, bf16, int8_convrot, or fp8_scaled
+  --timeout SECONDS  Execution timeout; consider 10800 for high quality
+  --dry-run          Validate and display settings without starting Colab
   -h, --help          Show this help
 
 Environment overrides:
@@ -21,6 +31,7 @@ Environment overrides:
   COLAB_EXEC_TIMEOUT    Notebook execution timeout in seconds (default: 3600)
   COLAB_SESSION_NAME    Name for the session created for this run
   H3_DURATION_SECONDS   Requested clip length in seconds (default: 12)
+  H3_QUALITY_PRESET     fast, balanced, or high (default: fast)
 
 Prompt image tags follow supplied order: first --image is <Picture 1>,
 second --image is <Picture 2>, and so on.
@@ -32,6 +43,8 @@ RUNNER="$SCRIPT_DIR/scripts/runner.py"
 INPUT_IMAGES=()
 PROMPT_FILE=""
 OUTPUT_TARGET=""
+RENDER_ARGS=()
+DRY_RUN=0
 
 while (($#)); do
   case "$1" in
@@ -53,6 +66,16 @@ while (($#)); do
     -h|--help)
       usage
       exit 0
+      ;;
+    --quality|--duration|--seed|--width|--height|--steps|--crf|--reference-image-size|--diffusion-variant|--timeout)
+      (($# >= 2)) || { echo "Missing value after $1" >&2; exit 2; }
+      RENDER_ARGS+=("$1" "$2")
+      shift 2
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      RENDER_ARGS+=("$1")
+      shift
       ;;
     *)
       echo "Unknown option: $1" >&2
@@ -77,7 +100,9 @@ for input_path in "${INPUT_IMAGES[@]}"; do
 done
 [[ -f "$PROMPT_FILE" && -s "$PROMPT_FILE" ]] || { echo "Prompt file is missing or empty: $PROMPT_FILE" >&2; exit 2; }
 [[ -f "$RUNNER" ]] || { echo "Bundled runner not found: $RUNNER" >&2; exit 2; }
-command -v colab >/dev/null 2>&1 || { echo "Colab CLI is missing. Install it with: uv tool install google-colab-cli" >&2; exit 127; }
+if (( ! DRY_RUN )); then
+  command -v colab >/dev/null 2>&1 || { echo "Colab CLI is missing. Install it with: uv tool install google-colab-cli" >&2; exit 127; }
+fi
 
 HIGH_MEM="${COLAB_HIGH_MEM:-1}"
 [[ "$HIGH_MEM" =~ ^(0|1)$ ]] || { echo "COLAB_HIGH_MEM must be 0 or 1." >&2; exit 2; }
@@ -89,5 +114,6 @@ for input_path in "${INPUT_IMAGES[@]}"; do ARGS+=(--image "$input_path"); done
 ARGS+=(--prompt "$PROMPT_FILE" --gpu "${COLAB_GPU:-A100}" --timeout "$EXEC_TIMEOUT")
 if [[ -n "$OUTPUT_TARGET" ]]; then ARGS+=(--output "$OUTPUT_TARGET"); fi
 if (( ! HIGH_MEM )); then ARGS+=(--no-high-mem); fi
+ARGS+=("${RENDER_ARGS[@]}")
 
 exec python3 "$RUNNER" "${ARGS[@]}"

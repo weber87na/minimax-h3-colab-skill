@@ -27,6 +27,49 @@ ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 PICTURE_RE = re.compile(r"<Picture\s+(\d+)>")
 NAME_RE = re.compile(r"[^A-Za-z0-9_-]+")
 AUTH = os.environ.get("COLAB_AUTH", "oauth2")
+QUALITY_PRESETS = {
+    "fast": {"steps": 4, "video_crf": 20, "reference_image_size": "match", "sampler": "euler", "scheduler": "beta", "use_turbo": True},
+    "balanced": {"steps": 20, "video_crf": 18, "reference_image_size": "match", "sampler": "res_multistep", "scheduler": "simple", "use_turbo": False},
+    "high": {"steps": 50, "video_crf": 16, "reference_image_size": "max", "sampler": "res_multistep", "scheduler": "simple", "use_turbo": False},
+}
+RENDER_KEYS = ("quality_preset", "width", "height", "steps", "video_crf", "reference_image_size", "diffusion_variant")
+RENDER_ENV = {
+    "quality_preset": "H3_QUALITY_PRESET", "width": "H3_WIDTH", "height": "H3_HEIGHT",
+    "steps": "H3_STEPS", "video_crf": "H3_VIDEO_CRF", "reference_image_size": "H3_REFERENCE_IMAGE_SIZE",
+    "diffusion_variant": "H3_DIFFUSION_VARIANT",
+}
+
+
+def resolve_render_settings(defaults: dict[str, Any], job: dict[str, Any]) -> dict[str, Any]:
+    """Resolve explicit job > batch/CLI defaults > preset, before allocating a GPU."""
+    values = {key: value for key, value in defaults.items() if key in RENDER_KEYS}
+    values.update({key: job[key] for key in RENDER_KEYS if key in job})
+    preset = values.get("quality_preset", "fast")
+    if not isinstance(preset, str) or preset not in QUALITY_PRESETS:
+        raise ValueError("quality_preset must be fast, balanced, or high.")
+    settings = {"quality_preset": preset, "width": 1344, "height": 768,
+                "diffusion_variant": "auto", **QUALITY_PRESETS[preset], **values}
+    for key, lower, upper in (("width", 32, 32768), ("height", 32, 32768), ("steps", 1, 100), ("video_crf", 0, 51)):
+        value = settings[key]
+        if type(value) is not int or not lower <= value <= upper:
+            raise ValueError(f"{key} must be an integer between {lower} and {upper}.")
+    width, height = settings["width"], settings["height"]
+    if width % 32 or height % 32 or min(width, height) > 768 or width * height > 1344 * 768:
+        raise ValueError("width/height must be multiples of 32, with short edge <= 768 and pixel area <= 1344*768; generate at native size before any separate upscale.")
+    if settings["reference_image_size"] not in ("match", "max"):
+        raise ValueError("reference_image_size must be match or max.")
+    if settings["diffusion_variant"] not in ("auto", "bf16", "int8_convrot", "fp8_scaled"):
+        raise ValueError("diffusion_variant must be auto, bf16, int8_convrot, or fp8_scaled.")
+    return settings
+
+
+def job_summary(job: dict[str, Any]) -> dict[str, Any]:
+    frames = max(5, round(job["duration_seconds"] * 24))
+    frames += (5 - frames % 17) % 17
+    return {"id": job["id"], "title": job["title"], "output": str(job["output_path"]),
+            "metadata": str(job["output_path"].with_suffix(".json")), "seed": job["seed"],
+            "duration_seconds": job["duration_seconds"], "frames": frames,
+            "actual_duration_seconds": frames / 24, "render_settings": job["render_settings"]}
 
 
 class ColabCommandError(RuntimeError):
@@ -318,7 +361,11 @@ def compose_ref2va_prompt(
     return prompt
 
 
-def resolve_jobs(manifest: dict[str, Any], output_dir: Path) -> list[dict[str, Any]]:
+def resolve_jobs(manifest: dict[str, Any], output_dir: Path, render_defaults: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    if not isinstance(manifest, dict):
+        raise ValueError("Manifest must be a JSON object.")
+    defaults = {key: manifest[key] for key in RENDER_KEYS if key in manifest}
+    defaults.update(render_defaults or {})
     jobs = manifest.get("jobs")
     if not isinstance(jobs, list) or not jobs:
         raise ValueError("Manifest must contain a non-empty jobs list.")
@@ -331,6 +378,7 @@ def resolve_jobs(manifest: dict[str, Any], output_dir: Path) -> list[dict[str, A
     for index, raw in enumerate(jobs, start=1):
         if not isinstance(raw, dict):
             raise ValueError(f"Job {index} must be an object.")
+        settings = resolve_render_settings(defaults, raw)
         refs = raw.get("reference_images", raw.get("images"))
         if not isinstance(refs, list) or not 1 <= len(refs) <= 9:
             raise ValueError(f"Job {index} must have 1–9 reference images.")
@@ -341,6 +389,7 @@ def resolve_jobs(manifest: dict[str, Any], output_dir: Path) -> list[dict[str, A
                 raise ValueError(f"Reference image is missing or empty: {path}")
             image_paths.append(path)
         prompt_file = raw.get("prompt_file")
+        prompt_path = None
         if prompt_file:
             prompt_path = Path(str(prompt_file)).expanduser().resolve()
             if not prompt_path.is_file() or prompt_path.stat().st_size == 0:
@@ -367,17 +416,22 @@ def resolve_jobs(manifest: dict[str, Any], output_dir: Path) -> list[dict[str, A
         seen_ids.add(job_id)
         stem = safe_name(raw.get("output_name") or raw.get("title"), f"h3_{index:02d}")
         output = Path(str(raw.get("output_path") or output_dir / f"{stem}_{job_id}.mp4")).expanduser().resolve()
-        if output in seen_outputs:
+        if output.suffix.lower() != ".mp4":
+            raise ValueError(f"Output path must end in .mp4: {output}")
+        metadata_output = output.with_suffix(".json")
+        if output in seen_outputs or metadata_output in seen_outputs:
             raise ValueError(f"Multiple jobs target the same output path: {output}")
-        seen_outputs.add(output)
+        seen_outputs.update((output, metadata_output))
         output.parent.mkdir(parents=True, exist_ok=True)
         resolved.append({
             "id": job_id,
             "title": str(raw.get("title") or f"Video {index}")[:120],
             "prompt": prompt,
+            "prompt_path": prompt_path,
             "reference_images": image_paths,
             "duration_seconds": duration,
             "seed": seed,
+            "render_settings": settings,
             "output_path": output,
         })
     return resolved
@@ -414,11 +468,30 @@ def run_batch(
     output_dir: Path,
     exec_timeout: float,
     create_session_if_named: bool = False,
+    render_defaults: dict[str, Any] | None = None,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     if not NOTEBOOK.is_file():
         raise FileNotFoundError(f"Bundled inference notebook not found: {NOTEBOOK}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    jobs = resolve_jobs(manifest, output_dir)
+    if not math.isfinite(exec_timeout) or exec_timeout <= 0:
+        raise ValueError("Execution timeout must be a positive finite number.")
+    jobs = resolve_jobs(manifest, output_dir, render_defaults)
+    # Sidecars must never replace a source manifest, prompt, image, or progress
+    # file. Validate the whole batch before the first progress write or upload.
+    inputs = {manifest_path.resolve()}
+    destinations: set[Path] = set()
+    for job in jobs:
+        inputs.update(job["reference_images"])
+        if job["prompt_path"] is not None:
+            inputs.add(job["prompt_path"])
+        destinations.update((job["output_path"], job["output_path"].with_suffix(".json")))
+    if destinations & inputs:
+        raise ValueError(f"Output or metadata path would overwrite an input: {sorted(str(p) for p in destinations & inputs)}")
+    if progress_path is not None and progress_path.resolve() in inputs | destinations:
+        raise ValueError("Progress path must be separate from all inputs, video outputs, and metadata sidecars.")
+    if dry_run:
+        return {"status": "dry_run", "jobs": [job_summary(job) for job in jobs]}
     owns_session = session is None or create_session_if_named
     if session is None:
         session = f"h3-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}-{uuid.uuid4().hex[:6]}"
@@ -430,7 +503,7 @@ def run_batch(
         "status": "starting",
         "session": session,
         "gpu": gpu,
-        "jobs": [{"id": job["id"], "title": job["title"], "status": "queued", "output": str(job["output_path"])} for job in jobs],
+        "jobs": [{**job_summary(job), "status": "queued"} for job in jobs],
         "log_tail": [],
         "updated_at": now_iso(),
     }
@@ -477,6 +550,7 @@ def run_batch(
             prompt_path.write_text(job["prompt"], encoding="utf-8")
             remote_prompt = f"{remote_prefix}_prompt.txt"
             remote_output = f"{remote_prefix}_output.mp4"
+            remote_metadata = f"{remote_prefix}_metadata.json"
             call_colab(
                 ["upload", "--session", session, str(prompt_path), remote_prompt],
                 label=f"upload prompt for {job['title']}",
@@ -495,8 +569,10 @@ def run_batch(
                 "H3_SEED=" + str(job["seed"]),
                 "H3_OUTPUT_PREFIX=MiniMax_H3_" + job["id"][:20],
                 "H3_OUTPUT_PATH=" + remote_output,
-                "H3_JOB_TIMEOUT_SECONDS=" + str(min(exec_timeout, 7200)),
+                "H3_METADATA_PATH=" + remote_metadata,
+                "H3_JOB_TIMEOUT_SECONDS=" + str(exec_timeout),
             ]
+            env_values.extend(f"{env}={job['render_settings'][key]}" for key, env in RENDER_ENV.items())
             exec_args = ["exec", "--session", session, "--timeout", str(exec_timeout)]
             for value in env_values:
                 exec_args.extend(["--env", value])
@@ -516,8 +592,19 @@ def run_batch(
                 on_line=log_line,
             )
             verify_mp4(job["output_path"])
+            metadata_path = job["output_path"].with_suffix(".json")
+            call_colab(
+                ["download", "--session", session, remote_metadata, str(metadata_path)],
+                label=f"download settings for {job['title']}", timeout=120, on_line=log_line,
+            )
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            if not isinstance(metadata, dict):
+                raise ValueError("Notebook metadata must be a JSON object.")
+            metadata.update({"job_id": job["id"], "requested_settings": job["render_settings"],
+                             "requested_duration_seconds": job["duration_seconds"], "requested_seed": job["seed"]})
+            write_progress(metadata_path, metadata)
             current.update({"status": "completed", "finished_at": now_iso(), "bytes": job["output_path"].stat().st_size})
-            results.append({"id": job["id"], "output": str(job["output_path"]), "status": "completed"})
+            results.append({**job_summary(job), "status": "completed"})
             progress["updated_at"] = now_iso()
             write_progress(progress_path, progress)
     except ColabTimeoutError as exc:
@@ -604,9 +691,26 @@ def main() -> int:
     single_parser.add_argument("--gpu", default=os.environ.get("COLAB_GPU", "A100"))
     single_parser.add_argument("--no-high-mem", action="store_true")
     single_parser.add_argument("--timeout", type=float, default=float(os.environ.get("COLAB_EXEC_TIMEOUT", "3600")))
+    single_parser.add_argument("--seed", type=int, help="Fixed seed for controlled comparisons")
+    single_parser.add_argument("--duration", type=float, default=float(os.environ.get("H3_DURATION_SECONDS", "12")))
+
+    for render_parser in (batch_parser, single_parser):
+        render_parser.add_argument("--quality", dest="quality_preset", choices=tuple(QUALITY_PRESETS), default=os.environ.get("H3_QUALITY_PRESET"), help="fast: Turbo; balanced: base 20 steps; high: base 50 steps, detailed references")
+        render_parser.add_argument("--width", type=int, help="Native canvas width; supply with --height")
+        render_parser.add_argument("--height", type=int, help="Native canvas height; supply with --width")
+        render_parser.add_argument("--steps", type=int, help="Override sampling steps (1–100); extra Turbo steps do not ensure better quality")
+        render_parser.add_argument("--crf", dest="video_crf", type=int, help="H.264 compression (0–51); lower values make larger files")
+        render_parser.add_argument("--reference-image-size", choices=("match", "max"))
+        render_parser.add_argument("--diffusion-variant", choices=("auto", "bf16", "int8_convrot", "fp8_scaled"))
+        render_parser.add_argument("--dry-run", action="store_true", help="Validate inputs and print resolved settings without starting Colab")
 
     args = parser.parse_args()
     try:
+        render_defaults = {}
+        if args.command in {"single", "batch"}:
+            if (args.width is None) != (args.height is None):
+                raise ValueError("Supply both --width and --height.")
+            render_defaults = {key: getattr(args, key) for key in RENDER_KEYS if getattr(args, key) is not None}
         if args.command == "usage":
             result = get_usage()
             if args.json:
@@ -634,7 +738,8 @@ def main() -> int:
                     "title": output.stem,
                     "prompt_file": str(Path(args.prompt).expanduser().resolve()),
                     "reference_images": args.image,
-                    "duration_seconds": float(os.environ.get("H3_DURATION_SECONDS", "12")),
+                    "duration_seconds": args.duration,
+                    "seed": args.seed,
                     "output_path": str(output),
                 }]
             }
@@ -652,9 +757,14 @@ def main() -> int:
                     output_dir=output.parent,
                     exec_timeout=args.timeout,
                     create_session_if_named=True,
+                    render_defaults=render_defaults,
+                    dry_run=args.dry_run,
                 )
             finally:
                 temp_manifest.unlink(missing_ok=True)
+            if args.dry_run:
+                print(json.dumps(progress, ensure_ascii=False, indent=2))
+                return 0
             if progress["status"] != "completed":
                 print(progress.get("error") or "One or more videos failed.", file=sys.stderr)
                 return 1
@@ -670,9 +780,11 @@ def main() -> int:
                 progress_path=args.progress.expanduser().resolve() if args.progress else None,
                 output_dir=args.output_dir.expanduser().resolve(),
                 exec_timeout=args.timeout,
+                render_defaults=render_defaults,
+                dry_run=args.dry_run,
             )
             print(json.dumps(progress, ensure_ascii=False))
-            return 0 if progress["status"] == "completed" else 1
+            return 0 if progress["status"] in {"completed", "dry_run"} else 1
     except Exception as exc:
         if args.command == "usage" and args.json:
             print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
