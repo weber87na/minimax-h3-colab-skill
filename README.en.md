@@ -1,6 +1,6 @@
 # MiniMax H3 Colab Skill
 
-This repository is a complete, standalone Codex skill for creating short MiniMax H3 Ref2VA videos from local reference images through Google Colab. Clone it, install the skill, authenticate the Colab CLI, and invoke the included runner or shell launcher. The repository contains:
+This repository is a complete, standalone Codex skill for creating short MiniMax H3 FL2VA first-frame or Ref2VA reference-to-video clips from local images through Google Colab. Clone it, install the skill, authenticate the Colab CLI, and invoke the included runner or shell launcher. The repository contains:
 
 - `SKILL.md`: the instructions Codex loads when this skill is selected;
 - `scripts/runner.py`: the session, usage, upload, batch, download, and cleanup runner;
@@ -94,7 +94,7 @@ Create a UTF-8 text file such as `prompt.txt`, then run:
   --output /absolute/path/intro.mp4
 ```
 
-The first image is exposed to the notebook as `<Picture 1>`, the second as `<Picture 2>`, and so on. Pass 1–9 non-empty image files. The prompt file must be non-empty UTF-8 text and is uploaded unchanged. If `--output` is omitted, the MP4 is written next to the first reference image with a `_minimax_h3.mp4` suffix.
+`--mode` defaults to `reference`: pass 1–9 non-empty image files, exposed to the notebook as `<Picture 1>`, `<Picture 2>`, and so on. Use `--mode first_frame` with exactly one image for FL2VA first-frame conditioning. `--width` and `--height` must be supplied together; each is a multiple of 32 and their area may not exceed 1344×768. The prompt file must be non-empty UTF-8 text and is uploaded unchanged. If `--output` is omitted, the MP4 is written next to the first reference image with a `_minimax_h3.mp4` suffix.
 
 The default clip length is 12 seconds. Use `--duration` (or `H3_DURATION_SECONDS`) for 4–15 seconds, and `--seed` for repeatable comparisons:
 
@@ -181,8 +181,11 @@ For several clips, keep all jobs in one manifest so they reuse one Colab session
       "id": "demo",
       "title": "CLI demo",
       "quality_preset": "fast",
+      "inference_mode": "first_frame",
+      "width": 512,
+      "height": 512,
       "reference_images": ["/absolute/path/girl-front.png"],
-      "prompt": "A concise Ref2VA prompt referring to <Picture 1>.",
+      "prompt": "A concise FL2VA prompt describing motion from the supplied first frame.",
       "duration_seconds": 12,
       "output_name": "demo"
     }
@@ -201,7 +204,7 @@ python3 scripts/runner.py batch \
   --progress /absolute/path/outputs/progress.json
 ```
 
-Add `--dry-run` to inspect the full manifest without creating or reusing a remote session. The runner validates all local inputs before starting. It uploads each job's references and prompt, executes the bundled notebook, downloads and verifies the MP4, and continues with the next job. A later failure does not delete completed outputs. A session created by the batch is stopped during cleanup, including after an error or timeout. If you pass `--session NAME` to reuse an existing session, add `--stop-on-complete` when that session should be stopped after the queue.
+Add `--dry-run` to inspect the full manifest without creating or reusing a remote session. The runner validates all local inputs, modes, image counts, and dimensions before starting. It uploads each job's references and prompt, executes the bundled notebook, downloads and verifies the MP4, and continues with the next job. A later failure does not delete completed outputs. A session created by the batch is stopped during cleanup, including after an error or timeout. If you pass `--session NAME` to reuse an existing session, add `--stop-on-complete` when that session should be stopped after the queue.
 
 The installed skill can also be invoked directly without the cloned repository:
 
