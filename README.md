@@ -1,8 +1,8 @@
 # MiniMax H3 Colab Skill
 
-This repository is a standalone Codex skill for creating short MiniMax H3 Ref2VA videos from local reference images through Google Colab. It includes the skill instructions, the inference notebook, a Python runner, a shell launcher, an idempotent installer, and runner tests.
+This repository is a standalone Codex skill for creating short MiniMax H3 FL2VA first-frame or Ref2VA reference-to-video clips from local images through Google Colab. It includes the skill instructions, the inference notebook, a Python runner, a shell launcher, an idempotent installer, and runner tests.
 
-本儲存庫是可獨立使用的 Codex 技能，用於透過 Google Colab 將本機參照圖片製作成短篇 MiniMax H3 Ref2VA 影片。內容包含技能指示、推論 Notebook、Python runner、Shell 啟動器、可重複執行的安裝程式，以及 runner 測試。
+本儲存庫是可獨立使用的 Codex 技能，用於透過 Google Colab 將本機圖片製作成短篇 MiniMax H3 FL2VA 首幀或 Ref2VA 多參照影片。內容包含技能指示、推論 Notebook、Python runner、Shell 啟動器、可重複執行的安裝程式，以及 runner 測試。
 
 ## Documentation
 
@@ -36,7 +36,7 @@ After OAuth2 is complete, run one inference with:
   --output /absolute/path/result.mp4
 ```
 
-可重複傳入 1–9 個 `--image`；順序會對應 prompt 中的 `<Picture 1>` 至 `<Picture 9>`。`prompt.txt` 會以 UTF-8 原文上傳並傳給 Notebook。
+預設 `--mode reference` 可重複傳入 1–9 個 `--image`，順序對應 prompt 中的 `<Picture 1>` 至 `<Picture 9>`；`--mode first_frame` 則只傳一張首幀圖。可用 `--width`／`--height` 一起指定輸出尺寸（32 的倍數，總面積不超過 1344×768）。`prompt.txt` 會以 UTF-8 原文上傳並傳給 Notebook。
 
 Repeat `--image` for 1–9 ordered references. Their order maps to `<Picture 1>` through `<Picture 9>`, and the UTF-8 prompt file is uploaded verbatim to the notebook.
 

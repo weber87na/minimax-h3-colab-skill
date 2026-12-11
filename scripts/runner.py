@@ -55,7 +55,7 @@ def resolve_render_settings(defaults: dict[str, Any], job: dict[str, Any]) -> di
             raise ValueError(f"{key} must be an integer between {lower} and {upper}.")
     width, height = settings["width"], settings["height"]
     if width % 32 or height % 32 or min(width, height) > 768 or width * height > 1344 * 768:
-        raise ValueError("width/height must be multiples of 32, with short edge <= 768 and pixel area <= 1344*768; generate at native size before any separate upscale.")
+        raise ValueError("width/height must be divisible by 32, with short edge <= 768, and dimensions may not exceed 1344*768 pixels; generate at native size before any separate upscale.")
     if settings["reference_image_size"] not in ("match", "max"):
         raise ValueError("reference_image_size must be match or max.")
     if settings["diffusion_variant"] not in ("auto", "bf16", "int8_convrot", "fp8_scaled"):
@@ -69,7 +69,12 @@ def job_summary(job: dict[str, Any]) -> dict[str, Any]:
     return {"id": job["id"], "title": job["title"], "output": str(job["output_path"]),
             "metadata": str(job["output_path"].with_suffix(".json")), "seed": job["seed"],
             "duration_seconds": job["duration_seconds"], "frames": frames,
-            "actual_duration_seconds": frames / 24, "render_settings": job["render_settings"]}
+            "actual_duration_seconds": frames / 24, "inference_mode": job["inference_mode"],
+            "width": job["width"], "height": job["height"], "render_settings": job["render_settings"]}
+INFERENCE_MODES = {"reference", "first_frame"}
+DEFAULT_WIDTH = 1344
+DEFAULT_HEIGHT = 768
+MAX_PIXELS = DEFAULT_WIDTH * DEFAULT_HEIGHT
 
 
 class ColabCommandError(RuntimeError):
@@ -267,6 +272,16 @@ def safe_name(value: Any, fallback: str) -> str:
     return candidate or fallback
 
 
+def validate_dimensions(width: Any, height: Any, *, label: str = "Video") -> tuple[int, int]:
+    if isinstance(width, bool) or not isinstance(width, int) or width <= 0 or width % 32:
+        raise ValueError(f"{label} width must be a positive integer divisible by 32.")
+    if isinstance(height, bool) or not isinstance(height, int) or height <= 0 or height % 32:
+        raise ValueError(f"{label} height must be a positive integer divisible by 32.")
+    if width * height > MAX_PIXELS:
+        raise ValueError(f"{label} dimensions may not exceed {MAX_PIXELS:,} pixels (1344×768).")
+    return width, height
+
+
 def shot_timestamp(seconds: float) -> str:
     milliseconds = round(seconds * 1000)
     minutes, remainder = divmod(milliseconds, 60_000)
@@ -382,6 +397,16 @@ def resolve_jobs(manifest: dict[str, Any], output_dir: Path, render_defaults: di
         refs = raw.get("reference_images", raw.get("images"))
         if not isinstance(refs, list) or not 1 <= len(refs) <= 9:
             raise ValueError(f"Job {index} must have 1–9 reference images.")
+        inference_mode = raw.get("inference_mode", "reference")
+        if not isinstance(inference_mode, str) or inference_mode not in INFERENCE_MODES:
+            raise ValueError(f"Job {index} inference_mode must be 'reference' or 'first_frame'.")
+        if inference_mode == "first_frame" and len(refs) != 1:
+            raise ValueError(f"Job {index} first_frame mode requires exactly one reference image.")
+        # Width/height are resolved once, with quality settings, so CLI and
+        # manifest defaults cannot disagree with the per-job values.
+        width, height = validate_dimensions(
+            settings["width"], settings["height"], label=f"Job {index}"
+        )
         image_paths: list[Path] = []
         for image in refs:
             path = Path(str(image)).expanduser().resolve()
@@ -429,6 +454,9 @@ def resolve_jobs(manifest: dict[str, Any], output_dir: Path, render_defaults: di
             "prompt": prompt,
             "prompt_path": prompt_path,
             "reference_images": image_paths,
+            "inference_mode": inference_mode,
+            "width": width,
+            "height": height,
             "duration_seconds": duration,
             "seed": seed,
             "render_settings": settings,
@@ -511,8 +539,10 @@ def run_batch(
 
     def log_line(line: str) -> None:
         # Avoid copying full prompt text into logs/state files.
-        if not line or len(line) > 320 or "<Picture" in line or "<Subject" in line or "[Chinese]" in line:
+        if not line or "<Picture" in line or "<Subject" in line or "[Chinese]" in line:
             return
+        if len(line) > 320:
+            line = line[:317] + "..."
         progress["log_tail"] = (progress["log_tail"] + [line])[-30:]
         progress["updated_at"] = now_iso()
         write_progress(progress_path, progress)
@@ -562,8 +592,7 @@ def run_batch(
             notebook_copy = job_notebook_dir / "MiniMax_H3_Turbo_Colab.ipynb"
             shutil.copy2(NOTEBOOK, notebook_copy)
             env_values = [
-                "H3_INFERENCE_MODE=reference",
-                "H3_REFERENCE_IMAGES=" + json.dumps(remote_refs, separators=(",", ":")),
+                "H3_INFERENCE_MODE=" + job["inference_mode"],
                 "H3_PROMPT_FILE=" + remote_prompt,
                 "H3_DURATION_SECONDS=" + str(job["duration_seconds"]),
                 "H3_SEED=" + str(job["seed"]),
@@ -573,6 +602,10 @@ def run_batch(
                 "H3_JOB_TIMEOUT_SECONDS=" + str(exec_timeout),
             ]
             env_values.extend(f"{env}={job['render_settings'][key]}" for key, env in RENDER_ENV.items())
+            if job["inference_mode"] == "reference":
+                env_values.append("H3_REFERENCE_IMAGES=" + json.dumps(remote_refs, separators=(",", ":")))
+            else:
+                env_values.append("H3_INPUT_IMAGE=" + remote_refs[0])
             exec_args = ["exec", "--session", session, "--timeout", str(exec_timeout)]
             for value in env_values:
                 exec_args.extend(["--env", value])
@@ -600,7 +633,7 @@ def run_batch(
             metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
             if not isinstance(metadata, dict):
                 raise ValueError("Notebook metadata must be a JSON object.")
-            metadata.update({"job_id": job["id"], "requested_settings": job["render_settings"],
+            metadata.update({"job_id": job["id"], "inference_mode": job["inference_mode"], "requested_settings": job["render_settings"],
                              "requested_duration_seconds": job["duration_seconds"], "requested_seed": job["seed"]})
             write_progress(metadata_path, metadata)
             current.update({"status": "completed", "finished_at": now_iso(), "bytes": job["output_path"].stat().st_size})
@@ -688,6 +721,7 @@ def main() -> int:
     single_parser.add_argument("--image", "-i", action="append", required=True)
     single_parser.add_argument("--prompt", "-p", required=True)
     single_parser.add_argument("--output", "-o")
+    single_parser.add_argument("--mode", choices=sorted(INFERENCE_MODES), default="reference")
     single_parser.add_argument("--gpu", default=os.environ.get("COLAB_GPU", "A100"))
     single_parser.add_argument("--no-high-mem", action="store_true")
     single_parser.add_argument("--timeout", type=float, default=float(os.environ.get("COLAB_EXEC_TIMEOUT", "3600")))
@@ -738,6 +772,7 @@ def main() -> int:
                     "title": output.stem,
                     "prompt_file": str(Path(args.prompt).expanduser().resolve()),
                     "reference_images": args.image,
+                    "inference_mode": args.mode,
                     "duration_seconds": args.duration,
                     "seed": args.seed,
                     "output_path": str(output),

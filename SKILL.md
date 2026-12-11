@@ -1,17 +1,17 @@
 ---
 name: minimax-h3-colab
-description: Create short MiniMax H3 reference-to-video clips from local images through Google Colab CLI, with fast, balanced, and high quality presets. Use for image-guided H3 video generation or sequential batches.
+description: Create short MiniMax H3 first-frame or reference-to-video clips from local images through Google Colab CLI, with fast, balanced, and high quality presets. Use when a user asks for image-guided H3 video generation or a sequential batch of clips.
 ---
 
 # MiniMax H3 on Colab
 
-Use the bundled notebook and `scripts/runner.py` to generate Ref2VA video from local reference images. The Colab CLI must be installed and authenticated with an available compute-unit balance and GPU allocation.
+Use the bundled notebook and `scripts/runner.py` to generate MiniMax H3 video from local images. Jobs default to Ref2VA; choose `first_frame` for FL2VA first-frame conditioning. The Colab CLI must be installed and authenticated with an available compute-unit balance and GPU allocation.
 
 ## Workflow
 
-1. Inspect the requested images and any supplied prompt file. Keep image order stable: image 1 maps to `<Picture 1>`, image 2 to `<Picture 2>`, through image 9. Map each subject to its reference and keep appearance consistent between shots.
-2. If the user supplied a prompt file, pass it through unchanged. Otherwise write a complete Ref2VA prompt with `subject_definitions`, `summary`, `retention_analysis`, `detailed_description` shot blocks, `overall_soundscape`, and `non_diegetic_music`. Give each shot one main action, a clear camera instruction, and timing that fits the clip; describe continuity, dialogue, and sounds without conflicting instructions. Include dialogue in its shot with `<d>[Chinese] ...</d>` when requested. Use `compose_ref2va_prompt` for structured shot input.
-3. Select quality explicitly when the user expresses a preference: use `high` for best-detail attempts, `balanced` for a middle ground, or `fast` for quick drafts. Unspecified quality remains `fast` for compatibility. Explain that higher quality costs more GPU time and is not a guarantee. For a first high-quality trial, prefer 5–8 seconds and 1–2 shots; allow `--timeout 10800` and compare with the same seed, references, and prompt.
+1. Inspect the requested image(s) and any supplied prompt file. `reference` accepts 1–9 ordered images mapped to `<Picture 1>` through `<Picture 9>`; keep appearance consistent between shots. `first_frame` requires exactly one image and uses FL2VA first-frame conditioning.
+2. If the user supplied a prompt file, pass it through unchanged. Otherwise, for `reference`, write a complete Ref2VA prompt with `subject_definitions`, `summary`, `retention_analysis`, `detailed_description` shot blocks, `overall_soundscape`, and `non_diegetic_music`. Give each shot one main action, a clear camera instruction, and timing that fits the clip; describe continuity, dialogue, and sounds without conflicting instructions. Include dialogue in its shot with `<d>[Chinese] ...</d>` when requested. Use `compose_ref2va_prompt` for structured shot input. For `first_frame`, describe motion and shots from the supplied opening image using FL2VA prompt conventions.
+3. Select quality explicitly when the user expresses a preference: use `high` for best-detail attempts, `balanced` for a middle ground, or `fast` for quick drafts. Unspecified quality remains `fast` for compatibility. Explain that higher quality costs more GPU time and is not a guarantee. For a first high-quality trial, prefer 5–8 seconds and 1–2 shots; allow `--timeout 10800` and compare with the same seed, images, and prompt.
 4. Put jobs in a UTF-8 JSON manifest. Run `batch --dry-run` to inspect effective settings and validate inputs without allocating Colab. Check access and balance with `python3 scripts/runner.py usage --json` before inference. Sufficient compute units do not guarantee GPU or high-memory allocation; report failures plainly.
 5. Run one batch. The runner uploads each job's images and prompt, executes the notebook sequentially on the same live session, downloads each MP4 and its settings metadata, and stops the session when it created it. For an existing session, pass `--stop-on-complete` when the user wants it stopped after the batch.
 6. Confirm each output exists and report its path and effective quality. Preserve completed clips if a later job fails. Do not claim a visual quality improvement from offline validation alone; inspect actual generated clips before making that claim.
@@ -40,6 +40,9 @@ Example high-quality manifest:
       "title": "intro",
       "reference_images": ["/absolute/path/girl.jpg"],
       "prompt_file": "/absolute/path/prompt.txt",
+      "inference_mode": "reference",
+      "width": 1344,
+      "height": 768,
       "duration_seconds": 8,
       "seed": 42,
       "output_name": "intro"
@@ -48,6 +51,8 @@ Example high-quality manifest:
 }
 ```
 
+Omit `inference_mode` to keep the compatible `reference` default. Width and height default to 1344×768; each must be a positive multiple of 32 and their area must not exceed 1344×768 pixels. A first-frame job must have exactly one reference image.
+
 Run from this skill directory:
 
 ```bash
@@ -55,12 +60,16 @@ python3 scripts/runner.py batch --manifest /absolute/path/jobs.json --dry-run
 python3 scripts/runner.py batch --manifest /absolute/path/jobs.json --gpu A100 --timeout 10800 --output-dir /absolute/path/outputs
 ```
 
+For a single FL2VA clip, pass `--mode first_frame` and one `--image` to `scripts/runner.py single`; optionally set `--width` and `--height`. The shell launcher accepts the same options.
+
 Use `--no-high-mem` when high-memory allocation is unavailable or not desired. For a named existing session, add `--session SESSION --stop-on-complete` if the requested workflow should end that session.
+
+On Windows hosts, run the Colab CLI and this runner inside WSL, where the CLI is installed and authenticated.
 
 ## Operational limits
 
-- Each job requires 1–9 non-empty reference images, a non-empty UTF-8 prompt, and a duration from 4–15 seconds.
-- Keep all jobs in one batch to reuse the same Colab session. Changing presets or model variants may require loading different model weights.
+- Each job requires 1–9 non-empty images, a non-empty UTF-8 prompt, and a duration from 4–15 seconds. `first_frame` requires exactly one image.
+- Keep all jobs in one batch to reuse the same Colab session. Changing presets, modes, or model variants may require loading different model weights.
 - Do not blindly retry a timed-out `colab exec`: the remote kernel may still be working. The runner stops sessions it owns during cleanup and records completed jobs before reporting the failure.
 - Do not expose OAuth credentials or runtime tokens in prompts, manifests, browser state, or logs.
 - The bundled `assets/MiniMax_H3_Turbo_Colab.ipynb` supports all three presets despite its compatibility filename.
